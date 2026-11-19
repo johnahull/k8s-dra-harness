@@ -6,12 +6,20 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 
 	"github.com/johnahull/k8s-dra-harness/internal/driver"
 	"gopkg.in/yaml.v3"
 	"k8s.io/apimachinery/pkg/api/resource"
 	"k8s.io/apimachinery/pkg/util/validation"
+)
+
+var pciBDFPattern = regexp.MustCompile(`^[[:xdigit:]]{4}:[[:xdigit:]]{2}:[[:xdigit:]]{2}\.[0-7]$`)
+
+const (
+	testPlanModeDual          = "dual"
+	scenarioDirectVFIORestart = "direct-vfio-restart"
 )
 
 // Config describes one run against an existing cluster.
@@ -42,10 +50,11 @@ const (
 // secrets must already be available to the target cluster; the harness never
 // creates cluster-wide KubeVirt configuration or guest credentials.
 type KubeVirt struct {
-	Namespace  string `yaml:"namespace"`
-	Image      string `yaml:"image"`
-	Attachment string `yaml:"attachment"`
-	DeviceName string `yaml:"deviceName"`
+	Namespace       string `yaml:"namespace"`
+	Image           string `yaml:"image"`
+	Attachment      string `yaml:"attachment"`
+	DeviceName      string `yaml:"deviceName"`
+	DeviceClassName string `yaml:"deviceClassName"`
 	// CPUModel overrides KubeVirt's default CPU model for VM compatibility
 	// tests. host-passthrough is required when testing large PCI apertures.
 	CPUModel string `yaml:"cpuModel"`
@@ -128,6 +137,11 @@ type SriovPolicy struct {
 type TestPlan struct {
 	Profile       string               `yaml:"profile"`
 	Scenarios     []string             `yaml:"scenarios"`
+	TargetNode    string               `yaml:"targetNode"`
+	TargetBDF     string               `yaml:"targetBDF"`
+	AlternateBDF  string               `yaml:"alternateBDF"`
+	ExpectedMode  string               `yaml:"expectedMode"`
+	HostInventory string               `yaml:"hostInventory"`
 	WorkloadImage string               `yaml:"workloadImage"`
 	Selector      string               `yaml:"selector"`
 	ClaimConfig   *ClaimConfig         `yaml:"claimConfig"`
@@ -139,8 +153,9 @@ type TestPlan struct {
 // TestPlanLifecycle controls mutations outside the normal harness install.
 // Existing-driver runs require these explicit opt-ins.
 type TestPlanLifecycle struct {
-	AllowWorkloads bool `yaml:"allowWorkloads"`
-	AllowRestart   bool `yaml:"allowRestart"`
+	AllowWorkloads             bool `yaml:"allowWorkloads"`
+	AllowRestart               bool `yaml:"allowRestart"`
+	HoldAfterAllocationSeconds int  `yaml:"holdAfterAllocationSeconds"`
 }
 
 // TestPlanVerification configures the external topology verification scripts.
@@ -226,6 +241,9 @@ func Load(path string) (*Config, error) {
 		if c.TestPlan.Verification.EvidenceDir != "" && !filepath.IsAbs(c.TestPlan.Verification.EvidenceDir) {
 			c.TestPlan.Verification.EvidenceDir = filepath.Join(base, c.TestPlan.Verification.EvidenceDir)
 		}
+		if c.TestPlan.HostInventory != "" && !filepath.IsAbs(c.TestPlan.HostInventory) {
+			c.TestPlan.HostInventory = filepath.Join(base, c.TestPlan.HostInventory)
+		}
 	}
 	if c.Namespace == "" {
 		c.Namespace = "dra-harness"
@@ -299,6 +317,9 @@ func (c *Config) Validate() error {
 			if c.KubeVirt.Namespace != "" && len(validation.IsDNS1123Label(c.KubeVirt.Namespace)) > 0 {
 				problems = append(problems, errors.New("kubevirt namespace must be a DNS label"))
 			}
+			if c.KubeVirt.DeviceClassName != "" && len(validation.IsDNS1123Subdomain(c.KubeVirt.DeviceClassName)) > 0 {
+				problems = append(problems, errors.New("kubevirt deviceClassName must be a DNS subdomain"))
+			}
 			if c.KubeVirt.Attachment == KubeVirtAttachmentNetwork && c.KubeVirt.DeviceName != "" {
 				if len(validation.IsDNS1123Label(c.KubeVirt.DeviceName)) > 0 || c.KubeVirt.DeviceName == "default" {
 					problems = append(problems, errors.New("kubevirt network deviceName must be a DNS label other than default"))
@@ -368,6 +389,27 @@ func (c *Config) Validate() error {
 		problems = append(problems, errors.New("kubevirt configuration requires workload: kubevirt"))
 	}
 	if c.TestPlan != nil {
+		if c.TestPlan.TargetNode != "" && len(validation.IsDNS1123Subdomain(c.TestPlan.TargetNode)) > 0 {
+			problems = append(problems, errors.New("testPlan targetNode must be a node name"))
+		}
+		if c.TestPlan.TargetBDF != "" && !pciBDFPattern.MatchString(c.TestPlan.TargetBDF) {
+			problems = append(problems, errors.New("testPlan targetBDF must be a PCI domain:bus:device.function address"))
+		}
+		if c.TestPlan.AlternateBDF != "" && (!pciBDFPattern.MatchString(c.TestPlan.AlternateBDF) || c.TestPlan.AlternateBDF == c.TestPlan.TargetBDF) {
+			problems = append(problems, errors.New("testPlan alternateBDF must be a different PCI function address"))
+		}
+		if c.TestPlan.ExpectedMode != "" && c.TestPlan.ExpectedMode != testPlanModeDual && c.TestPlan.ExpectedMode != "gim" && c.TestPlan.ExpectedMode != "auto" && c.TestPlan.ExpectedMode != "prebound" {
+			problems = append(problems, errors.New("testPlan expectedMode must be dual, gim, auto, or prebound"))
+		}
+		if c.TestPlan.ExpectedMode != "" && (c.TestPlan.TargetNode == "" || c.TestPlan.HostInventory == "") {
+			problems = append(problems, errors.New("testPlan expectedMode requires targetNode and hostInventory"))
+		}
+		if c.TestPlan.HostInventory != "" && c.TestPlan.ExpectedMode == "" {
+			problems = append(problems, errors.New("testPlan hostInventory requires expectedMode"))
+		}
+		if c.TestPlan.Lifecycle.HoldAfterAllocationSeconds < 0 || c.TestPlan.Lifecycle.HoldAfterAllocationSeconds > 600 {
+			problems = append(problems, errors.New("testPlan lifecycle holdAfterAllocationSeconds must be between 0 and 600"))
+		}
 		if c.Workload == WorkloadKubeVirt {
 			problems = append(problems, errors.New("testPlan cannot be combined with workload: kubevirt"))
 		}
@@ -401,7 +443,8 @@ func (c *Config) Validate() error {
 		}
 		validScenarios := map[string]bool{
 			"resource-slices": true, "counters": true, "sibling-exclusion": true,
-			"sibling-exclusion-reverse": true, "alternate-device": true,
+			"sibling-exclusion-reverse": true, "alternate-device": true, "class-isolation": true,
+			"direct-vfio-release": true, scenarioDirectVFIORestart: true, "direct-vfio-two-claims": true,
 			"capacity": true, "release": true, "release-orders": true, "restart": true, "restart-active": true, "topology": true,
 		}
 		hasAMDDriver := false
@@ -415,8 +458,25 @@ func (c *Config) Validate() error {
 			if !validScenarios[scenario] {
 				problems = append(problems, fmt.Errorf("unsupported testPlan scenario %q", scenario))
 			}
-			if (scenario == "sibling-exclusion" || scenario == "capacity") && !hasAMDDriver {
+			if (scenario == "sibling-exclusion" || scenario == "sibling-exclusion-reverse" || scenario == "class-isolation" || scenario == "direct-vfio-release" || scenario == scenarioDirectVFIORestart || scenario == "direct-vfio-two-claims" || scenario == "capacity") && !hasAMDDriver {
 				problems = append(problems, fmt.Errorf("testPlan scenario %q requires the amd driver", scenario))
+			}
+			if scenario == scenarioDirectVFIORestart && !c.TestPlan.Lifecycle.AllowRestart {
+				problems = append(problems, fmt.Errorf("testPlan scenario %q requires lifecycle.allowRestart: true", scenario))
+			}
+			if scenario == scenarioDirectVFIORestart && c.TestPlan.TargetNode == "" {
+				problems = append(problems, errors.New("testPlan direct-vfio-restart requires targetNode"))
+			}
+			requiresQualifiedPF := scenario == "class-isolation" || scenario == "direct-vfio-release" || scenario == scenarioDirectVFIORestart ||
+				((scenario == "sibling-exclusion" || scenario == "sibling-exclusion-reverse") && c.TestPlan.ExpectedMode != "")
+			if requiresQualifiedPF && c.TestPlan.TargetBDF == "" {
+				problems = append(problems, fmt.Errorf("testPlan scenario %q requires targetBDF", scenario))
+			}
+			if requiresQualifiedPF && c.TestPlan.ExpectedMode != testPlanModeDual {
+				problems = append(problems, fmt.Errorf("testPlan scenario %q requires dual mode and hostInventory", scenario))
+			}
+			if scenario == "direct-vfio-two-claims" && (c.TestPlan.TargetBDF == "" || c.TestPlan.AlternateBDF == "" || c.TestPlan.ExpectedMode != testPlanModeDual) {
+				problems = append(problems, errors.New("testPlan direct-vfio-two-claims requires dual mode and two qualified BDFs"))
 			}
 			if scenario == "topology" && len(c.TestPlan.Topology) == 0 {
 				problems = append(problems, errors.New("testPlan topology scenario requires topology cases"))

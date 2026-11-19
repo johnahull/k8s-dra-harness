@@ -27,6 +27,7 @@ import (
 const (
 	requestName    = "device"
 	cpuRequestName = "cpu"
+	cpuDeviceClass = "dra.cpu"
 	checkTimeout   = 10 * time.Minute
 	launcherLabel  = "vmi.kubevirt.io/id"
 )
@@ -130,7 +131,6 @@ func (r *Runner) Run(ctx context.Context, namespace, id string, config *runconfi
 	if guestDeviceName == "" {
 		guestDeviceName = driverName + "-device"
 	}
-
 	claimName := fmt.Sprintf("dra-vmi-%s-%s-claim", id, driverName)
 	vmiName := fmt.Sprintf("dra-vmi-%s-%s", id, driverName)
 	labels := map[string]string{
@@ -219,11 +219,14 @@ func (r *Runner) Run(ctx context.Context, namespace, id string, config *runconfi
 // backend can test ordinary GPU claims, grouped CPU claims, and driver-specific
 // VFIO/SR-IOV claims.
 func BuildClaim(name, namespace string, config *runconfig.KubeVirt, driverName, deviceClass string, labels map[string]string) (*resourcev1.ResourceClaim, error) {
+	if config != nil && config.DeviceClassName != "" {
+		deviceClass = config.DeviceClassName
+	}
 	count, err := kubeVirtDeviceCount(config)
 	if err != nil {
 		return nil, err
 	}
-	if count > 1 && (driverName == "cpu" || deviceClass == "dra.cpu") {
+	if count > 1 && (driverName == cpuRequestName || deviceClass == cpuDeviceClass) {
 		return nil, fmt.Errorf("kubevirt deviceCount greater than one is not supported for CPU claims")
 	}
 	exact := &resourcev1.ExactDeviceRequest{DeviceClassName: deviceClass}
@@ -345,7 +348,7 @@ func kubeVirtFeatureGate(attachment string) (string, bool) {
 }
 
 func kubeVirtRequestNames(driverName, deviceClass string, count int) []string {
-	if driverName == "cpu" || deviceClass == "dra.cpu" {
+	if driverName == cpuRequestName || deviceClass == cpuDeviceClass {
 		return []string{cpuRequestName}
 	}
 	return kubeVirtRequestNamesForAttachment(runconfig.KubeVirtAttachmentGPU, count)
@@ -428,7 +431,7 @@ func kubeVirtClaimCapacity(config *runconfig.KubeVirt, driverName, deviceClass s
 			capacity[resourcev1.QualifiedName(name)] = quantity
 		}
 	}
-	if driverName == "cpu" || deviceClass == "dra.cpu" {
+	if driverName == cpuRequestName || deviceClass == cpuDeviceClass {
 		if len(capacity) == 0 {
 			capacity[resourcev1.QualifiedName("dra.cpu/cpu")] = resource.MustParse("1")
 		}

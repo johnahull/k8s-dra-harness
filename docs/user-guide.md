@@ -356,11 +356,11 @@ image is not available in the target registry.
 
 For regular pod claims, `selector` supplies the default CEL device selector and
 `claimConfig` supplies an optional opaque DRA device configuration. The latter
-is useful for drivers such as AMD's `VfioDeviceConfig` backend-policy tests:
+is useful for AMD compute-to-VFIO `VfioDeviceConfig` backend-policy tests:
 
 ```yaml
 testPlan:
-  selector: 'device.attributes["gpu.amd.com"].type == "vfio"'
+  selector: 'device.attributes["gpu.amd.com"].type == "amdgpu" && !has(device.attributes["gpu.amd.com"].computePartition)'
   claimConfig:
     requests: [device]
     driver: gpu.amd.com
@@ -375,13 +375,11 @@ The minimum structure is:
 
 ```yaml
 testPlan:
-  profile: amd-pr-91-topology
+  profile: amd-pr-91-basic
   scenarios:
     - resource-slices
     - counters
-    - sibling-exclusion
     - release
-    - topology
   lifecycle:
     allowWorkloads: true
 ```
@@ -392,8 +390,13 @@ Scenario behavior:
 | --- | --- | --- |
 | `resource-slices` | ResourceSlices are published. | Read-only. |
 | `counters` | Shared counters are published and can be rendered by `dra-counters.py`. | Read-only. |
-| `sibling-exclusion` | An AMD compute allocation prevents allocation of its matching VF sibling. | Creates claims and pods; AMD-only. |
-| `capacity` | AMD allocation eventually produces an expected-pending claim. | Creates up to 32 claims and pods; AMD-only. |
+| `sibling-exclusion` | An AMD compute allocation prevents allocation of its matching PF VFIO sibling. | Creates claims and pods; requires dual mode, inventory, and `targetBDF`. |
+| `sibling-exclusion-reverse` | A direct VFIO allocation prevents its matching compute sibling. | Binds a PF to VFIO; requires dual mode, inventory, and `targetBDF`. |
+| `class-isolation` | Compute and VFIO DeviceClasses reject the other device type. | Creates expected-pending claims and pods; requires dual mode, inventory, and `targetBDF`. |
+| `direct-vfio-release` | A direct PF claim restores dual publication after release. | Binds one PF; `holdAfterAllocationSeconds` permits host inspection. |
+| `direct-vfio-restart` | A held direct PF claim survives a targeted plugin restart and releases cleanly. | Binds one PF and restarts its plugin pod. |
+| `direct-vfio-two-claims` | Two PF claims remain independent through both release orders. | Binds two qualified PFs. |
+| `capacity` | AMD allocation eventually produces an expected-pending claim; in GIM mode, successful claims must equal eligible VF count. | Creates up to one past the VF count in GIM mode, otherwise up to 32 claims and pods. |
 | `release` | Deleting a consumer releases its allocation. | Creates and deletes a claim and pod. |
 | `topology` | One claim with multiple requests can co-place devices using `matchAttribute`. | Creates a claim or claim template and pod. |
 | `restart` | Selected driver pods can restart and resume ResourceSlice publication. | Deletes matching driver pods; requires `allowWorkloads` and `allowRestart`. |
@@ -403,6 +406,31 @@ Scenario behavior:
 installation run. The harness cleans up its test pods, claims, and templates
 after each scenario and never deletes cluster-scoped DeviceClasses or
 ResourceSlices.
+
+### PR #91 live GPU profiles
+
+The [PR #91 examples](../examples/pr91/) are mode-specific run templates. Copy
+one into a run directory, replace `replace-me`, the PCI BDF placeholders, and
+`REPLACE-RUN-ID`, then point `DRA_HARNESS_CONFIG` at the copy. `targetNode`
+constrains consumer pods through the node's hostname label and limits restart
+to that node's kubelet-plugin pod. `targetBDF` and `alternateBDF` pin direct
+PF tests to GPUs already qualified for binding. A test with `expectedMode`
+also needs `hostInventory`, captured on the node with
+`scripts/pr91-host-inventory.py --node <node>`.
+
+`resource-slices` checks the latest complete AMD pool generation against that
+inventory. `dual` expects compute/VFIO pairs and one function counter per PF;
+`gim` expects VFIO VFs without PF entries, shared counters, or inferred
+partition profiles; `prebound` expects VFIO-only PFs; `auto` checks synthetic
+partition candidates and their mutexes. DeviceClass snapshots are saved with
+ResourceSlice and ResourceClaim snapshots. The GIM profile uses the VFIO class
+for `capacity` and `release`.
+
+The MI300X dual example deliberately creates no VFIO PF consumer because
+earlier MI300X tests found a PF reset could require a host reboot. Run
+direct-PF scenarios only after the target hardware is qualified for bind and
+rebind. KubeVirt examples use `kubevirt.deviceClassName: gpu.amd.com-vfio` to
+select a direct VFIO device; the default AMD class still selects compute.
 
 ### Topology cases
 
@@ -454,8 +482,8 @@ When `scriptsDir` is set:
   `dra-counters.py` for the `counters` scenario. Custom commands replace the
   default verifier list. Commands run without a shell; their stdout/stderr is
   saved as evidence.
-- ResourceSlice and all-namespace ResourceClaim JSON snapshots are saved for
-  the relevant scenario.
+- ResourceSlice, DeviceClass, and all-namespace ResourceClaim JSON snapshots
+  are saved for the relevant scenario.
 
 Custom `verification.commands` are argv arrays, not shell strings. They are
 resolved inside `scriptsDir`; commands outside that checkout are rejected.

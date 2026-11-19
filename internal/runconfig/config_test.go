@@ -194,6 +194,40 @@ func TestKubeVirtConfig(t *testing.T) {
 	}
 }
 
+func TestPR91ConfigValidation(t *testing.T) {
+	config := Config{Existing: true, Drivers: []Driver{{Name: "amd", Namespace: "gpu-system", PodSelector: "app=plugin"}}, TestPlan: &TestPlan{
+		Profile: "pr91", TargetNode: "gpu-node", TargetBDF: "0000:0a:00.0", ExpectedMode: "dual", HostInventory: "/tmp/inventory.json",
+		Scenarios: []string{"resource-slices", "sibling-exclusion", "sibling-exclusion-reverse", "class-isolation", "direct-vfio-restart"},
+		Lifecycle: TestPlanLifecycle{AllowWorkloads: true, AllowRestart: true},
+	}}
+	if err := config.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	config.TestPlan.HostInventory = ""
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "hostInventory") {
+		t.Fatalf("missing inventory accepted: %v", err)
+	}
+	config.TestPlan.HostInventory = "/tmp/inventory.json"
+	config.TestPlan.Lifecycle.AllowRestart = false
+	if err := config.Validate(); err == nil || !strings.Contains(err.Error(), "allowRestart") {
+		t.Fatalf("unsafe restart accepted: %v", err)
+	}
+}
+
+func TestPR91ExampleConfigsLoad(t *testing.T) {
+	paths, err := filepath.Glob("../../examples/pr91/*.yaml")
+	if err != nil || len(paths) == 0 {
+		t.Fatalf("finding PR 91 examples: %v, %v", paths, err)
+	}
+	for _, path := range paths {
+		t.Run(filepath.Base(path), func(t *testing.T) {
+			if _, err := Load(path); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestKubeVirtCPUDriver(t *testing.T) {
 	c := Config{
 		Workload: WorkloadKubeVirt,

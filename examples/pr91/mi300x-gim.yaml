@@ -1,0 +1,21 @@
+# Run only after the node has been placed in GIM mode and inventory recaptured.
+existing: true
+drivers:
+  - name: amd
+    namespace: replace-me
+    podSelector: app.kubernetes.io/component=kubeletplugin
+testPlan:
+  profile: pr91-mi300x-gim
+  targetNode: replace-me
+  expectedMode: gim
+  hostInventory: /home/jhull/dra-test-work/pr91/mi300x-gim-inventory.json
+  selector: >-
+    has(device.attributes["gpu.amd.com"].isVF) &&
+    device.attributes["gpu.amd.com"].isVF
+  scenarios: [resource-slices, release, capacity, restart]
+  lifecycle:
+    allowWorkloads: true
+    allowRestart: true
+  verification:
+    scriptsDir: /home/jhull/devel/dra-topology-aware-co-placement/testing/scripts
+    evidenceDir: /home/jhull/dra-test-work/evidence/pr91-REPLACE-RUN-ID/mi300x-gim

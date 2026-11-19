@@ -135,6 +135,12 @@ a mock device through a pod workload, and cleans up by default. Set
 
 ## Common workflows
 
+For PR #91 AMD GPU live hardware validation, start with the
+[mode-specific configs](examples/pr91/) and the
+[live runbook](https://github.com/johnahull/dra-topology-aware-co-placement/blob/feature/pr91-live-test-plan/testing/pr-test-plans/live-runbooks/pr-91-kep4815-live.md).
+The MI300X profile does not bind a full PF to VFIO; direct-PF profiles require
+a separately qualified GPU.
+
 ### Validate an already-installed driver
 
 Use `existing: true` when the driver was installed by another system or when

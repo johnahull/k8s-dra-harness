@@ -1,0 +1,20 @@
+# Run only after two disposable MI350P PFs have passed bind/reset/rebind qualification.
+existing: true
+drivers:
+  - name: amd
+    namespace: replace-me
+    podSelector: app.kubernetes.io/component=kubeletplugin
+testPlan:
+  profile: pr91-mi350p-direct
+  targetNode: replace-me
+  targetBDF: '0000:00:00.0' # Replace with the disposable PF that passed qualification.
+  alternateBDF: '0000:00:00.1' # Replace with a second qualified PF.
+  expectedMode: dual
+  hostInventory: /home/jhull/dra-test-work/pr91/mi350p-direct-inventory.json
+  scenarios: [resource-slices, counters, class-isolation, sibling-exclusion, sibling-exclusion-reverse, direct-vfio-restart, direct-vfio-two-claims]
+  lifecycle:
+    allowWorkloads: true
+    allowRestart: true
+  verification:
+    scriptsDir: /home/jhull/devel/dra-topology-aware-co-placement/testing/scripts
+    evidenceDir: /home/jhull/dra-test-work/evidence/pr91-REPLACE-RUN-ID/mi350p-direct

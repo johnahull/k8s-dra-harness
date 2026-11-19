@@ -158,6 +158,7 @@ type Snapshot struct {
 	Prefix         string
 	ResourceSlices string
 	ResourceClaims string
+	DeviceClasses  string
 }
 
 // SaveSnapshot writes all ResourceClaims and cluster-scoped ResourceSlices in
@@ -175,6 +176,10 @@ func (r *Runner) SaveSnapshot(ctx context.Context, client kubernetes.Interface, 
 	if err != nil {
 		return Snapshot{}, fmt.Errorf("listing ResourceClaims for snapshot: %w", err)
 	}
+	classes, err := client.ResourceV1().DeviceClasses().List(ctx, metav1.ListOptions{})
+	if err != nil {
+		return Snapshot{}, fmt.Errorf("listing DeviceClasses for snapshot: %w", err)
+	}
 	// Some Kubernetes API responses encode an empty list with a nil Items
 	// slice. Keep the snapshot JSON list-shaped for the Python verifiers.
 	if slices.Items == nil {
@@ -183,15 +188,22 @@ func (r *Runner) SaveSnapshot(ctx context.Context, client kubernetes.Interface, 
 	if claims.Items == nil {
 		claims.Items = make([]resourcev1.ResourceClaim, 0)
 	}
+	if classes.Items == nil {
+		classes.Items = make([]resourcev1.DeviceClass, 0)
+	}
 	snapshot := Snapshot{
 		Prefix:         prefix,
 		ResourceSlices: filepath.Join(r.config.EvidenceDir, sanitize(prefix)+"-resourceslices.json"),
 		ResourceClaims: filepath.Join(r.config.EvidenceDir, sanitize(prefix)+"-resourceclaims.json"),
+		DeviceClasses:  filepath.Join(r.config.EvidenceDir, sanitize(prefix)+"-deviceclasses.json"),
 	}
 	if err := writeJSON(snapshot.ResourceSlices, slices); err != nil {
 		return Snapshot{}, err
 	}
 	if err := writeJSON(snapshot.ResourceClaims, claims); err != nil {
+		return Snapshot{}, err
+	}
+	if err := writeJSON(snapshot.DeviceClasses, classes); err != nil {
 		return Snapshot{}, err
 	}
 	return snapshot, nil

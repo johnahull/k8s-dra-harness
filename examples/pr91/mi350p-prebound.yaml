@@ -1,0 +1,21 @@
+# Optional operator-managed PF mode: no active VFs and PF already on vfio-pci.
+existing: true
+drivers:
+  - name: amd
+    namespace: replace-me
+    podSelector: app.kubernetes.io/component=kubeletplugin
+testPlan:
+  profile: pr91-mi350p-prebound
+  targetNode: replace-me
+  expectedMode: prebound
+  hostInventory: /home/jhull/dra-test-work/pr91/mi350p-prebound-inventory.json
+  selector: >-
+    has(device.attributes["gpu.amd.com"].isVF) &&
+    !device.attributes["gpu.amd.com"].isVF
+  scenarios: [resource-slices, release, restart]
+  lifecycle:
+    allowWorkloads: true
+    allowRestart: true
+  verification:
+    scriptsDir: /home/jhull/devel/dra-topology-aware-co-placement/testing/scripts
+    evidenceDir: /home/jhull/dra-test-work/evidence/pr91-REPLACE-RUN-ID/mi350p-prebound

@@ -1,0 +1,22 @@
+# Requires existing KubeVirt DRA support and guest SSH credentials in the namespace.
+existing: true
+workload: kubevirt
+kubevirt:
+  allowExisting: true
+  namespace: replace-me
+  image: quay.io/containerdisks/fedora:42
+  attachment: gpu
+  deviceClassName: gpu.amd.com-vfio
+  selector: >-
+    has(device.attributes["gpu.amd.com"].isVF) &&
+    device.attributes["gpu.amd.com"].isVF
+  cloudInitSecret: replace-me
+  guest:
+    virtctl: virtctl
+    username: fedora
+    privateKeySecret: replace-me
+    command: "lspci -D -nn | grep -i '1002:' && echo PASS"
+    expectedOutput: PASS
+drivers:
+  - name: amd
+    namespace: replace-me

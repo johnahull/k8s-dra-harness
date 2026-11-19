@@ -40,15 +40,17 @@ type DriverTarget struct {
 // Runner owns only objects carrying its owner label. It does not delete
 // cluster-scoped DRA objects or resources belonging to an installed driver.
 type Runner struct {
-	clients   *clients.Settings
-	config    *runconfig.TestPlan
-	namespace string
-	owner     string
-	verify    *verification.Runner
-	targets   []DriverTarget
-	claims    []string
-	pods      []string
-	templates []string
+	clients        *clients.Settings
+	config         *runconfig.TestPlan
+	inventory      *hostInventory
+	targetHostname string
+	namespace      string
+	owner          string
+	verify         *verification.Runner
+	targets        []DriverTarget
+	claims         []string
+	pods           []string
+	templates      []string
 }
 
 // New creates a scenario runner. The caller is responsible for ensuring the
@@ -59,6 +61,17 @@ func New(client *clients.Settings, config *runconfig.TestPlan, namespace, kubeco
 	}
 	if config == nil {
 		return nil, errors.New("test plan configuration is nil")
+	}
+	if config.ExpectedMode != "" && config.HostInventory == "" {
+		return nil, errors.New("test plan expectedMode requires hostInventory")
+	}
+	var inventory *hostInventory
+	if config.HostInventory != "" {
+		var err error
+		inventory, err = readHostInventory(config.HostInventory, config.TargetNode)
+		if err != nil {
+			return nil, err
+		}
 	}
 	verify, err := verification.New(verification.Config{
 		ScriptsDir:         config.Verification.ScriptsDir,
@@ -72,8 +85,9 @@ func New(client *clients.Settings, config *runconfig.TestPlan, namespace, kubeco
 	return &Runner{
 		clients:   client,
 		config:    config,
+		inventory: inventory,
 		namespace: namespace,
-		owner:     "testplan",
+		owner:     "testplan-" + rand.String(8),
 		verify:    verify,
 	}, nil
 }
@@ -81,6 +95,16 @@ func New(client *clients.Settings, config *runconfig.TestPlan, namespace, kubeco
 // Run executes configured scenarios in the declared order and always cleans
 // up claims, templates, and consumers created by this runner.
 func (r *Runner) Run(ctx context.Context, targets []DriverTarget) (runErr error) {
+	if r.config.TargetNode != "" {
+		node, err := r.clients.K8s.CoreV1().Nodes().Get(ctx, r.config.TargetNode, metav1.GetOptions{})
+		if err != nil {
+			return fmt.Errorf("checking target node %s: %w", r.config.TargetNode, err)
+		}
+		r.targetHostname = node.Labels["kubernetes.io/hostname"]
+		if r.targetHostname == "" {
+			return fmt.Errorf("target node %s lacks kubernetes.io/hostname label", r.config.TargetNode)
+		}
+	}
 	r.targets = append([]DriverTarget(nil), targets...)
 	defer func() {
 		cleanupCtx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
@@ -99,9 +123,17 @@ func (r *Runner) Run(ctx context.Context, targets []DriverTarget) (runErr error)
 		case "sibling-exclusion":
 			err = r.siblingExclusion(ctx)
 		case "sibling-exclusion-reverse":
-			err = r.siblingExclusionOrder(ctx, true)
+			err = r.siblingExclusionReverse(ctx)
 		case "alternate-device":
 			err = r.alternateDevice(ctx)
+		case "class-isolation":
+			err = r.classIsolation(ctx)
+		case "direct-vfio-restart":
+			err = r.directVFIORestart(ctx, targets)
+		case "direct-vfio-release":
+			err = r.directVFIORelease(ctx)
+		case "direct-vfio-two-claims":
+			err = r.directVFIOTwoClaims(ctx)
 		case "capacity":
 			err = r.capacity(ctx)
 		case "release":
@@ -129,7 +161,7 @@ func (r *Runner) Run(ctx context.Context, targets []DriverTarget) (runErr error)
 			return fmt.Errorf("scenario %s: %w", scenario, err)
 		}
 		switch scenario {
-		case "sibling-exclusion", "sibling-exclusion-reverse", "alternate-device", "capacity", "release", "release-orders":
+		case "sibling-exclusion", "sibling-exclusion-reverse", "alternate-device", "class-isolation", "direct-vfio-release", "direct-vfio-restart", "direct-vfio-two-claims", "capacity", "release", "release-orders":
 			if _, err := r.snapshot(ctx, scenario); err != nil {
 				return fmt.Errorf("capturing %s evidence: %w", scenario, err)
 			}
@@ -159,8 +191,15 @@ func (r *Runner) counters(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("listing ResourceSlices: %w", err)
 	}
+	selected := slices.Items
+	if r.config.TargetNode != "" {
+		selected, err = currentAMDSlices(slices.Items, r.config.TargetNode)
+		if err != nil {
+			return err
+		}
+	}
 	found := false
-	for _, slice := range slices.Items {
+	for _, slice := range selected {
 		if len(slice.Spec.SharedCounters) > 0 {
 			found = true
 			break
@@ -186,6 +225,19 @@ func (r *Runner) verifyResources(ctx context.Context) error {
 	}
 	if len(slices.Items) == 0 {
 		return errors.New("no ResourceSlices were published")
+	}
+	if r.config.ExpectedMode != "" {
+		for _, class := range []string{"gpu.amd.com", "gpu.amd.com-vfio"} {
+			if _, err := r.clients.K8s.ResourceV1().DeviceClasses().Get(ctx, class, metav1.GetOptions{}); err != nil {
+				return fmt.Errorf("checking expected DeviceClass %s: %w", class, err)
+			}
+		}
+		if r.config.ExpectedMode == modeAuto {
+			if _, err := r.clients.K8s.ResourceV1().DeviceClasses().Get(ctx, "gpu.amd.com-spx", metav1.GetOptions{}); err != nil {
+				return fmt.Errorf("checking expected DeviceClass gpu.amd.com-spx: %w", err)
+			}
+		}
+		return assertAMDPublication(r.config.ExpectedMode, r.inventory, slices.Items)
 	}
 	return nil
 }
@@ -288,7 +340,17 @@ func (r *Runner) runTopologyCase(ctx context.Context, topology runconfig.Topolog
 }
 
 func (r *Runner) siblingExclusion(ctx context.Context) error {
-	return r.siblingExclusionOrder(ctx, false)
+	if r.config.ExpectedMode == "" {
+		return r.siblingExclusionOrder(ctx, false)
+	}
+	return r.runSiblingExclusion(ctx, false)
+}
+
+func (r *Runner) siblingExclusionReverse(ctx context.Context) error {
+	if r.config.ExpectedMode == "" {
+		return r.siblingExclusionOrder(ctx, true)
+	}
+	return r.runSiblingExclusion(ctx, true)
 }
 
 func (r *Runner) siblingExclusionOrder(ctx context.Context, reverse bool) error {
@@ -301,7 +363,7 @@ func (r *Runner) siblingExclusionOrder(ctx context.Context, reverse bool) error 
 	}
 	firstType := "compute"
 	firstSelector := amdComputeSelector
-	secondType := "vfio"
+	secondType := deviceTypeVFIO
 	secondSelector := "device.attributes[\"gpu.amd.com\"].type == 'vfio'"
 	if reverse {
 		firstType, secondType = secondType, firstType
@@ -339,6 +401,100 @@ func (r *Runner) siblingExclusionOrder(ctx context.Context, reverse bool) error 
 	return nil
 }
 
+func (r *Runner) runSiblingExclusion(ctx context.Context, reverse bool) error {
+	if r.config.ExpectedMode != modeDual || r.inventory == nil {
+		return errors.New("sibling exclusion requires dual-mode host inventory")
+	}
+	if err := r.requireDirectPF(r.config.TargetBDF); err != nil {
+		return err
+	}
+	classes := []string{"gpu.amd.com", "gpu.amd.com-vfio"}
+	selectors := []string{`device.attributes["gpu.amd.com"].type == 'amdgpu'`, `device.attributes["gpu.amd.com"].type == 'vfio'`}
+	if reverse {
+		classes[0], classes[1] = classes[1], classes[0]
+		selectors[0], selectors[1] = selectors[1], selectors[0]
+	}
+	if r.config.TargetBDF != "" {
+		attribute := "resource.kubernetes.io/pciBusID"
+		if reverse {
+			attribute = "gpu.amd.com/pciAddr"
+		}
+		selectors[0] += " && " + pciExpression(attribute+"="+r.config.TargetBDF)
+	}
+	for _, class := range classes {
+		if _, err := r.clients.K8s.ResourceV1().DeviceClasses().Get(ctx, class, metav1.GetOptions{}); err != nil {
+			return fmt.Errorf("sibling exclusion requires DeviceClass %s: %w", class, err)
+		}
+	}
+	firstClaim := r.name("sibling-first-claim")
+	firstPod := r.name("sibling-first-pod")
+	claim, pod, err := r.createSelectedConsumer(ctx, firstClaim, firstPod, classes[0], selectors[0])
+	if err != nil {
+		return err
+	}
+	if err := r.waitAllocated(ctx, pod, []string{claim}); err != nil {
+		return fmt.Errorf("allocating first sibling: %w", err)
+	}
+	pci, err := r.allocatedPCI(ctx, claim)
+	if err != nil {
+		return err
+	}
+	if pci == "" {
+		return errors.New("sibling-exclusion could not find a PCI identity for the allocated first device")
+	}
+	if r.config.TargetBDF != "" && !strings.HasSuffix(pci, "="+r.config.TargetBDF) {
+		return fmt.Errorf("first sibling allocated %s, want %s", pci, r.config.TargetBDF)
+	}
+	secondClaim := r.name("sibling-second-claim")
+	secondPod := r.name("sibling-second-pod")
+	secondAttribute := "gpu.amd.com/pciAddr"
+	if reverse {
+		secondAttribute = "resource.kubernetes.io/pciBusID"
+	}
+	second, secondConsumer, err := r.createSelectedConsumer(ctx, secondClaim, secondPod, classes[1], selectors[1]+" && "+pciExpression(secondAttribute+"="+r.config.TargetBDF))
+	if err != nil {
+		return err
+	}
+	if err := r.waitPending(ctx, secondConsumer, second); err != nil {
+		return err
+	}
+	if _, err := r.snapshot(ctx, "sibling-pending"); err != nil {
+		return err
+	}
+	// Remove the pending sibling before releasing the first claim: on MI300X,
+	// preparing a newly unblocked PF VFIO claim can make the GPU unrecoverable.
+	return r.deletePodCompletely(ctx, secondConsumer)
+}
+
+func (r *Runner) classIsolation(ctx context.Context) error {
+	if r.config.ExpectedMode != modeDual || r.inventory == nil {
+		return errors.New("class isolation requires dual-mode host inventory")
+	}
+	if err := r.requireDirectPF(r.config.TargetBDF); err != nil {
+		return err
+	}
+	for _, test := range []struct{ class, selector, bdfAttribute string }{
+		{"gpu.amd.com", `device.attributes["gpu.amd.com"].type == 'vfio'`, "gpu.amd.com/pciAddr"},
+		{"gpu.amd.com-vfio", `device.attributes["gpu.amd.com"].type == 'amdgpu'`, "resource.kubernetes.io/pciBusID"},
+	} {
+		if _, err := r.clients.K8s.ResourceV1().DeviceClasses().Get(ctx, test.class, metav1.GetOptions{}); err != nil {
+			return err
+		}
+		selector := test.selector
+		if r.config.TargetBDF != "" {
+			selector += " && " + pciExpression(test.bdfAttribute+"="+r.config.TargetBDF)
+		}
+		claim, pod, err := r.createSelectedConsumer(ctx, r.name("class-isolation-claim"), r.name("class-isolation-pod"), test.class, selector)
+		if err != nil {
+			return err
+		}
+		if err := r.waitPending(ctx, pod, claim); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
 func (r *Runner) alternateDevice(ctx context.Context) error {
 	const class = "gpu.amd.com"
 	compute := amdComputeSelector
@@ -369,6 +525,155 @@ func (r *Runner) alternateDevice(ctx context.Context) error {
 		return fmt.Errorf("alternate VFIO claim selected the compute sibling at %s", firstPCI)
 	}
 	return nil
+}
+
+func (r *Runner) directVFIORestart(ctx context.Context, targets []DriverTarget) error {
+	if r.config.ExpectedMode != modeDual || r.inventory == nil || r.config.TargetNode == "" {
+		return errors.New("direct-vfio-restart requires dual-mode host inventory and targetNode")
+	}
+	if _, err := r.clients.K8s.ResourceV1().DeviceClasses().Get(ctx, "gpu.amd.com-vfio", metav1.GetOptions{}); err != nil {
+		return err
+	}
+	bdf := r.config.TargetBDF
+	if err := r.requireDirectPF(bdf); err != nil {
+		return err
+	}
+	selector := fmt.Sprintf(`device.attributes["gpu.amd.com"].type == 'vfio' && device.attributes["gpu.amd.com"].pciAddr == %q`, bdf)
+	claim, pod, err := r.createSelectedConsumer(ctx, r.name("direct-vfio-claim"), r.name("direct-vfio-pod"), "gpu.amd.com-vfio", selector)
+	if err != nil {
+		return err
+	}
+	if err := r.waitAllocated(ctx, pod, []string{claim}); err != nil {
+		return fmt.Errorf("preparing direct VFIO PF %s: %w", bdf, err)
+	}
+	if _, err := r.snapshot(ctx, "direct-before-restart"); err != nil {
+		return err
+	}
+	if err := r.restartPods(ctx, targets); err != nil {
+		return err
+	}
+	var lastPublicationError error
+	if err := wait.PollUntilContextTimeout(ctx, 3*time.Second, scenarioTimeout, true, func(ctx context.Context) (bool, error) {
+		slices, err := r.clients.K8s.ResourceV1().ResourceSlices().List(ctx, metav1.ListOptions{})
+		if err != nil {
+			return false, err
+		}
+		lastPublicationError = assertDirectHeld(bdf, r.config.TargetNode, slices.Items)
+		return lastPublicationError == nil, nil
+	}); err != nil {
+		return fmt.Errorf("waiting for VFIO-only publication after direct claim restart: %w (last check: %v)", err, lastPublicationError)
+	}
+	if err := r.waitAllocated(ctx, pod, []string{claim}); err != nil {
+		return fmt.Errorf("claim %s did not survive plugin restart: %w", claim, err)
+	}
+	if _, err := r.snapshot(ctx, "direct-after-restart"); err != nil {
+		return err
+	}
+	if err := r.deletePodAndWait(ctx, pod, []string{claim}); err != nil {
+		return err
+	}
+	if err := r.waitForResources(ctx); err != nil {
+		return fmt.Errorf("waiting for dual publication after direct claim release: %w", err)
+	}
+	_, err = r.snapshot(ctx, "direct-after-release")
+	return err
+}
+
+func (r *Runner) directVFIORelease(ctx context.Context) error {
+	if r.config.ExpectedMode != modeDual || r.inventory == nil {
+		return errors.New("direct-vfio-release requires dual-mode host inventory")
+	}
+	bdf := r.config.TargetBDF
+	if err := r.requireDirectPF(bdf); err != nil {
+		return err
+	}
+	selector := fmt.Sprintf(`device.attributes["gpu.amd.com"].type == 'vfio' && device.attributes["gpu.amd.com"].pciAddr == %q`, bdf)
+	claim, pod, err := r.createSelectedConsumer(ctx, r.name("direct-release-claim"), r.name("direct-release-pod"), "gpu.amd.com-vfio", selector)
+	if err != nil {
+		return err
+	}
+	if err := r.waitAllocated(ctx, pod, []string{claim}); err != nil {
+		return fmt.Errorf("preparing direct VFIO PF %s: %w", bdf, err)
+	}
+	if _, err := r.snapshot(ctx, "direct-release-active"); err != nil {
+		return err
+	}
+	if hold := r.config.Lifecycle.HoldAfterAllocationSeconds; hold > 0 {
+		select {
+		case <-time.After(time.Duration(hold) * time.Second):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+	}
+	if err := r.deletePodAndWait(ctx, pod, []string{claim}); err != nil {
+		return err
+	}
+	if err := r.waitForResources(ctx); err != nil {
+		return fmt.Errorf("waiting for dual publication after direct PF release: %w", err)
+	}
+	_, err = r.snapshot(ctx, "direct-release-restored")
+	return err
+}
+
+func (r *Runner) directVFIOTwoClaims(ctx context.Context) error {
+	if r.config.ExpectedMode != modeDual || r.inventory == nil {
+		return errors.New("direct-vfio-two-claims requires dual-mode host inventory")
+	}
+	for _, bdf := range []string{r.config.TargetBDF, r.config.AlternateBDF} {
+		if err := r.requireDirectPF(bdf); err != nil {
+			return err
+		}
+	}
+	for run, releaseOrder := range [][]int{{0, 1}, {1, 0}} {
+		var claims, pods [2]string
+		for i, bdf := range []string{r.config.TargetBDF, r.config.AlternateBDF} {
+			selector := fmt.Sprintf(`device.attributes["gpu.amd.com"].type == 'vfio' && device.attributes["gpu.amd.com"].pciAddr == %q`, bdf)
+			claim, pod, err := r.createSelectedConsumer(ctx, r.name("direct-pair-claim"), r.name("direct-pair-pod"), "gpu.amd.com-vfio", selector)
+			if err != nil {
+				return err
+			}
+			claims[i], pods[i] = claim, pod
+			if err := r.waitAllocated(ctx, pod, []string{claim}); err != nil {
+				return fmt.Errorf("allocating direct VFIO PF %s: %w", bdf, err)
+			}
+		}
+		if _, err := r.snapshot(ctx, fmt.Sprintf("direct-pair-%d-both", run)); err != nil {
+			return err
+		}
+		first, second := releaseOrder[0], releaseOrder[1]
+		if err := r.deletePodAndWait(ctx, pods[first], []string{claims[first]}); err != nil {
+			return err
+		}
+		if err := r.waitAllocated(ctx, pods[second], []string{claims[second]}); err != nil {
+			return fmt.Errorf("remaining direct claim %s was disturbed by another release: %w", claims[second], err)
+		}
+		if _, err := r.snapshot(ctx, fmt.Sprintf("direct-pair-%d-one", run)); err != nil {
+			return err
+		}
+		if err := r.deletePodAndWait(ctx, pods[second], []string{claims[second]}); err != nil {
+			return err
+		}
+		if err := r.waitForResources(ctx); err != nil {
+			return fmt.Errorf("waiting for dual publication after two direct claims: %w", err)
+		}
+	}
+	return nil
+}
+
+func (r *Runner) requireDirectPF(bdf string) error {
+	if bdf == "" {
+		return errors.New("direct VFIO scenario requires a qualified targetBDF")
+	}
+	for _, host := range r.inventory.Devices {
+		if host.BDF != bdf {
+			continue
+		}
+		if host.Driver == deviceTypeAMDGPU && host.ParentBDF == "" && host.NumVFs == 0 {
+			return nil
+		}
+		return fmt.Errorf("targetBDF %s is not an eligible amdgpu PF", bdf)
+	}
+	return fmt.Errorf("targetBDF %s is absent from the host inventory", bdf)
 }
 
 func (r *Runner) release(ctx context.Context) error {
@@ -447,6 +752,13 @@ func (r *Runner) releaseOrders(ctx context.Context) error {
 }
 
 func (r *Runner) releaseClass(ctx context.Context) (string, error) {
+	if r.config.ExpectedMode == modeGIM || r.config.ExpectedMode == modePrebound {
+		const class = "gpu.amd.com-vfio"
+		if _, err := r.clients.K8s.ResourceV1().DeviceClasses().Get(ctx, class, metav1.GetOptions{}); err != nil {
+			return "", fmt.Errorf("checking release DeviceClass %q: %w", class, err)
+		}
+		return class, nil
+	}
 	candidates := make([]string, 0, len(r.targets)+4)
 	for _, target := range r.targets {
 		adapter, err := driver.Get(target.Name)
@@ -477,6 +789,9 @@ func (r *Runner) releaseClass(ctx context.Context) (string, error) {
 
 func (r *Runner) capacity(ctx context.Context) error {
 	class := "gpu.amd.com"
+	if r.config.ExpectedMode == modeGIM || r.config.ExpectedMode == modePrebound {
+		class = "gpu.amd.com-vfio"
+	}
 	if _, err := r.clients.K8s.ResourceV1().DeviceClasses().Get(ctx, class, metav1.GetOptions{}); err != nil {
 		if apierrors.IsNotFound(err) {
 			return errors.New("capacity requires gpu.amd.com DeviceClass")
@@ -484,6 +799,28 @@ func (r *Runner) capacity(ctx context.Context) error {
 		return fmt.Errorf("checking capacity DeviceClass %q: %w", class, err)
 	}
 	maxClaims := 32
+	expected := 0
+	if r.config.ExpectedMode == modeGIM && r.inventory != nil {
+		hostByBDF := make(map[string]hostPCIDevice, len(r.inventory.Devices))
+		for _, host := range r.inventory.Devices {
+			hostByBDF[host.BDF] = host
+		}
+		for _, pf := range r.inventory.Devices {
+			if pf.Driver != modeGIM || pf.ParentBDF != "" {
+				continue
+			}
+			for _, bdf := range pf.VFBDFs {
+				vf := hostByBDF[bdf]
+				if (vf.Driver == "" || vf.Driver == hostDriverVFIO) && vf.IOMMUGroup != "" {
+					expected++
+				}
+			}
+		}
+		if expected == 0 {
+			return errors.New("capacity scenario found no eligible GIM VFs in host inventory")
+		}
+		maxClaims = expected + 1
+	}
 	allocated := 0
 	for i := 0; i < maxClaims; i++ {
 		claimName := r.name(fmt.Sprintf("capacity-%02d-claim", i))
@@ -506,14 +843,35 @@ func (r *Runner) capacity(ctx context.Context) error {
 	if allocated == maxClaims {
 		return fmt.Errorf("capacity scenario did not exhaust after %d claims", maxClaims)
 	}
+	if expected > 0 && allocated != expected {
+		return fmt.Errorf("capacity scenario allocated %d VFs, want %d from host inventory", allocated, expected)
+	}
 	return nil
 }
 
 func (r *Runner) restart(ctx context.Context, targets []DriverTarget) error {
-	if err := r.restartDrivers(ctx, targets); err != nil {
+	if err := r.restartPods(ctx, targets); err != nil {
 		return err
 	}
-	return r.resourceSlices(ctx)
+	if err := r.waitForResources(ctx); err != nil {
+		return fmt.Errorf("waiting for publication after plugin restart: %w", err)
+	}
+	if _, err := r.snapshot(ctx, "restart"); err != nil {
+		return err
+	}
+	return r.runDefaultVerifiers(ctx, "restart")
+}
+
+func (r *Runner) waitForResources(ctx context.Context) error {
+	var lastErr error
+	err := wait.PollUntilContextTimeout(ctx, 3*time.Second, scenarioTimeout, true, func(ctx context.Context) (bool, error) {
+		lastErr = r.verifyResources(ctx)
+		return lastErr == nil, nil
+	})
+	if err != nil {
+		return fmt.Errorf("%w (last check: %v)", err, lastErr)
+	}
+	return nil
 }
 
 func (r *Runner) restartActive(ctx context.Context, targets []DriverTarget) error {
@@ -529,7 +887,7 @@ func (r *Runner) restartActive(ctx context.Context, targets []DriverTarget) erro
 	if err != nil {
 		return err
 	}
-	if err := r.restartDrivers(ctx, targets); err != nil {
+	if err := r.restartPods(ctx, targets); err != nil {
 		return err
 	}
 	if err := r.waitAllocated(ctx, pod, []string{claim}); err != nil {
@@ -551,7 +909,7 @@ func (r *Runner) restartActive(ctx context.Context, targets []DriverTarget) erro
 	return nil
 }
 
-func (r *Runner) restartDrivers(ctx context.Context, targets []DriverTarget) error {
+func (r *Runner) restartPods(ctx context.Context, targets []DriverTarget) error {
 	if len(targets) == 0 {
 		return errors.New("restart scenario has no driver targets")
 	}
@@ -563,10 +921,15 @@ func (r *Runner) restartDrivers(ctx context.Context, targets []DriverTarget) err
 		if err != nil {
 			return fmt.Errorf("listing %s driver pods: %w", target.Name, err)
 		}
-		if len(pods.Items) == 0 {
-			return fmt.Errorf("no pods matched %s selector %q", target.Name, target.Selector)
+		selected := r.restartCandidates(pods.Items)
+		oldUIDs := make(map[string]bool)
+		for _, pod := range selected {
+			oldUIDs[string(pod.UID)] = true
 		}
-		for _, pod := range pods.Items {
+		if len(selected) == 0 {
+			return fmt.Errorf("no %s kubelet-plugin pods matched selector %q on node %q", target.Name, target.Selector, r.config.TargetNode)
+		}
+		for _, pod := range selected {
 			if err := r.clients.K8s.CoreV1().Pods(target.Namespace).Delete(ctx, pod.Name, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 				return fmt.Errorf("restarting %s pod %s: %w", target.Name, pod.Name, err)
 			}
@@ -576,11 +939,18 @@ func (r *Runner) restartDrivers(ctx context.Context, targets []DriverTarget) err
 			if err != nil {
 				return false, err
 			}
-			if len(current.Items) == 0 {
-				return false, nil
-			}
+			replaced := 0
 			for _, pod := range current.Items {
+				if r.config.TargetNode != "" && (pod.Spec.NodeName != r.config.TargetNode || pod.Labels["app.kubernetes.io/component"] != "kubeletplugin") {
+					continue
+				}
+				if oldUIDs[string(pod.UID)] || pod.DeletionTimestamp != nil {
+					continue
+				}
 				if pod.Status.Phase != corev1.PodRunning {
+					return false, nil
+				}
+				if len(pod.Status.ContainerStatuses) == 0 {
 					return false, nil
 				}
 				for _, status := range pod.Status.ContainerStatuses {
@@ -588,13 +958,25 @@ func (r *Runner) restartDrivers(ctx context.Context, targets []DriverTarget) err
 						return false, nil
 					}
 				}
+				replaced++
 			}
-			return true, nil
+			return replaced >= len(selected), nil
 		}); err != nil {
 			return fmt.Errorf("waiting for %s driver restart: %w", target.Name, err)
 		}
 	}
 	return nil
+}
+
+func (r *Runner) restartCandidates(pods []corev1.Pod) []corev1.Pod {
+	selected := make([]corev1.Pod, 0, len(pods))
+	for _, pod := range pods {
+		if r.config.TargetNode != "" && (pod.Spec.NodeName != r.config.TargetNode || pod.Labels["app.kubernetes.io/component"] != "kubeletplugin") {
+			continue
+		}
+		selected = append(selected, pod)
+	}
+	return selected
 }
 
 func (r *Runner) createSelectedConsumer(ctx context.Context, claimName, podName, class, selector string) (string, string, error) {
@@ -631,7 +1013,7 @@ func (r *Runner) consumerPod(name string, claims []corev1.PodResourceClaim) *cor
 	for _, claim := range claims {
 		containerClaims = append(containerClaims, corev1.ResourceClaim{Name: claim.Name})
 	}
-	return &corev1.Pod{
+	pod := &corev1.Pod{
 		ObjectMeta: metav1.ObjectMeta{Name: name, Namespace: r.namespace, Labels: r.labels()},
 		Spec: corev1.PodSpec{
 			RestartPolicy:  corev1.RestartPolicyNever,
@@ -639,6 +1021,14 @@ func (r *Runner) consumerPod(name string, claims []corev1.PodResourceClaim) *cor
 			Containers:     []corev1.Container{{Name: "test", Image: image, Command: []string{"/bin/sh", "-ec", "sleep 600"}, Resources: corev1.ResourceRequirements{Claims: containerClaims}}},
 		},
 	}
+	if r.config.TargetNode != "" {
+		hostname := r.targetHostname
+		if hostname == "" {
+			hostname = r.config.TargetNode
+		}
+		pod.Spec.NodeSelector = map[string]string{"kubernetes.io/hostname": hostname}
+	}
+	return pod
 }
 
 func (r *Runner) defaultSelector(selector string) string {
@@ -742,8 +1132,8 @@ func (r *Runner) waitTemplateClaim(ctx context.Context, podName string) (string,
 }
 
 func (r *Runner) deletePodAndWait(ctx context.Context, podName string, claims []string) error {
-	if err := r.clients.K8s.CoreV1().Pods(r.namespace).Delete(ctx, podName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-		return fmt.Errorf("deleting pod %s: %w", podName, err)
+	if err := r.deletePodCompletely(ctx, podName); err != nil {
+		return err
 	}
 	return wait.PollUntilContextTimeout(ctx, 3*time.Second, scenarioTimeout, true, func(ctx context.Context) (bool, error) {
 		for _, claimName := range claims {
@@ -759,6 +1149,19 @@ func (r *Runner) deletePodAndWait(ctx context.Context, podName string, claims []
 			}
 		}
 		return true, nil
+	})
+}
+
+func (r *Runner) deletePodCompletely(ctx context.Context, podName string) error {
+	if err := r.clients.K8s.CoreV1().Pods(r.namespace).Delete(ctx, podName, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+		return fmt.Errorf("deleting pod %s: %w", podName, err)
+	}
+	return wait.PollUntilContextTimeout(ctx, 2*time.Second, scenarioTimeout, true, func(ctx context.Context) (bool, error) {
+		_, err := r.clients.K8s.CoreV1().Pods(r.namespace).Get(ctx, podName, metav1.GetOptions{})
+		if apierrors.IsNotFound(err) {
+			return true, nil
+		}
+		return false, err
 	})
 }
 
@@ -831,7 +1234,9 @@ func (r *Runner) runVerifier(ctx context.Context, name string, args ...string) e
 // call after a partially completed scenario.
 func (r *Runner) Cleanup(ctx context.Context) error {
 	var problems []error
-	for _, pod := range r.pods {
+	podsGone := true
+	for i := len(r.pods) - 1; i >= 0; i-- {
+		pod := r.pods[i]
 		if err := r.clients.K8s.CoreV1().Pods(r.namespace).Delete(ctx, pod, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
 			problems = append(problems, fmt.Errorf("deleting test pod %s: %w", pod, err))
 		}
@@ -851,12 +1256,14 @@ func (r *Runner) Cleanup(ctx context.Context) error {
 			}
 			return len(pods.Items) == 0, nil
 		}); err != nil {
+			podsGone = false
 			problems = append(problems, fmt.Errorf("waiting for test pod deletion: %w", err))
 		}
 	}
 	// Wait for all owned claims to lose their allocation before deleting them.
 	// This is also list-based to keep cleanup bounded for capacity scenarios.
-	if len(r.claims) > 0 {
+	claimsReleased := podsGone
+	if podsGone && len(r.claims) > 0 {
 		if err := wait.PollUntilContextTimeout(ctx, 2*time.Second, 2*time.Minute, true, func(ctx context.Context) (bool, error) {
 			claims, err := r.clients.K8s.ResourceV1().ResourceClaims(r.namespace).List(ctx, metav1.ListOptions{LabelSelector: "dra-harness/run=" + r.owner})
 			if err != nil {
@@ -872,18 +1279,28 @@ func (r *Runner) Cleanup(ctx context.Context) error {
 			}
 			return true, nil
 		}); err != nil {
+			claimsReleased = false
 			problems = append(problems, fmt.Errorf("waiting for test claims release: %w", err))
 		}
 	}
-	for _, claim := range r.claims {
-		if err := r.clients.K8s.ResourceV1().ResourceClaims(r.namespace).Delete(ctx, claim, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			problems = append(problems, fmt.Errorf("deleting test claim %s: %w", claim, err))
+	if claimsReleased {
+		for _, claim := range r.claims {
+			if err := r.clients.K8s.ResourceV1().ResourceClaims(r.namespace).Delete(ctx, claim, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				problems = append(problems, fmt.Errorf("deleting test claim %s: %w", claim, err))
+			}
 		}
+		for _, template := range r.templates {
+			if err := r.clients.K8s.ResourceV1().ResourceClaimTemplates(r.namespace).Delete(ctx, template, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
+				problems = append(problems, fmt.Errorf("deleting test claim template %s: %w", template, err))
+			}
+		}
+	} else {
+		problems = append(problems, errors.New("retaining test claims and templates until consumers disappear and allocations release"))
 	}
-	for _, template := range r.templates {
-		if err := r.clients.K8s.ResourceV1().ResourceClaimTemplates(r.namespace).Delete(ctx, template, metav1.DeleteOptions{}); err != nil && !apierrors.IsNotFound(err) {
-			problems = append(problems, fmt.Errorf("deleting test claim template %s: %w", template, err))
-		}
+	if len(problems) == 0 {
+		r.pods = nil
+		r.claims = nil
+		r.templates = nil
 	}
 	return errors.Join(problems...)
 }

@@ -1,0 +1,18 @@
+# First live PF bind on a disposable GPU. Arrange console/reboot access first.
+existing: true
+drivers:
+  - name: amd
+    namespace: replace-me
+testPlan:
+  profile: pr91-mi350p-qualify
+  targetNode: replace-me
+  targetBDF: '0000:00:00.0' # Replace with the disposable PF.
+  expectedMode: dual
+  hostInventory: /home/jhull/dra-test-work/pr91/mi350p-qualify-inventory.json
+  scenarios: [resource-slices, direct-vfio-release]
+  lifecycle:
+    allowWorkloads: true
+    holdAfterAllocationSeconds: 120
+  verification:
+    scriptsDir: /home/jhull/devel/dra-topology-aware-co-placement/testing/scripts
+    evidenceDir: /home/jhull/dra-test-work/evidence/pr91-REPLACE-RUN-ID/mi350p-qualify

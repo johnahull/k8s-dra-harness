@@ -195,6 +195,17 @@ func TestBuildVFIOClaim(t *testing.T) {
 	}
 }
 
+func TestBuildDirectVFIOClaimUsesVFIOClass(t *testing.T) {
+	claim, err := BuildClaim(testClaimName, "test", &runconfig.KubeVirt{DeviceClassName: "gpu.amd.com-vfio"}, "amd", "gpu.amd.com", nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	request := claim.Spec.Devices.Requests[0].Exactly
+	if request.DeviceClassName != "gpu.amd.com-vfio" || len(request.Selectors) != 0 || len(claim.Spec.Devices.Config) != 0 {
+		t.Fatalf("unexpected direct VFIO claim: %+v", claim.Spec.Devices)
+	}
+}
+
 func TestBuildCPUClaim(t *testing.T) {
 	claim, err := BuildClaim(testClaimName, "test", &runconfig.KubeVirt{}, cpuRequestName, "dra.cpu", nil)
 	if err != nil {

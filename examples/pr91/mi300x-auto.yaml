@@ -1,0 +1,18 @@
+# Both feature gates must be on; no partition-mode-changing claim is created.
+existing: true
+drivers:
+  - name: amd
+    namespace: replace-me
+    podSelector: app.kubernetes.io/component=kubeletplugin
+testPlan:
+  profile: pr91-mi300x-auto
+  targetNode: replace-me
+  expectedMode: auto
+  hostInventory: /home/jhull/dra-test-work/pr91/mi300x-auto-inventory.json
+  scenarios: [resource-slices, counters, restart]
+  lifecycle:
+    allowWorkloads: true
+    allowRestart: true
+  verification:
+    scriptsDir: /home/jhull/devel/dra-topology-aware-co-placement/testing/scripts
+    evidenceDir: /home/jhull/dra-test-work/evidence/pr91-REPLACE-RUN-ID/mi300x-auto

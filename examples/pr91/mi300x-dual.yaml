@@ -1,0 +1,19 @@
+# Copy to a run directory and replace node, namespace, inventory, and evidence paths.
+# This MI300X profile never creates a VFIO consumer for a full PF.
+existing: true
+drivers:
+  - name: amd
+    namespace: replace-me
+    podSelector: app.kubernetes.io/component=kubeletplugin
+testPlan:
+  profile: pr91-mi300x-dual
+  targetNode: replace-me
+  expectedMode: dual
+  hostInventory: /home/jhull/dra-test-work/pr91/mi300x-dual-inventory.json
+  scenarios: [resource-slices, counters, release, restart]
+  lifecycle:
+    allowWorkloads: true
+    allowRestart: true
+  verification:
+    scriptsDir: /home/jhull/devel/dra-topology-aware-co-placement/testing/scripts
+    evidenceDir: /home/jhull/dra-test-work/evidence/pr91-REPLACE-RUN-ID/mi300x-dual
