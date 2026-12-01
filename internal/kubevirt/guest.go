@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"strings"
+	"time"
 
 	"github.com/johnahull/k8s-dra-harness/internal/runconfig"
 	"github.com/johnahull/k8s-dra-harness/pkg/clients"
@@ -82,17 +83,42 @@ func runGuestCommand(ctx context.Context, settings *clients.Settings, namespace,
 		"--command", config.Command,
 		target,
 	}
-	command := exec.CommandContext(ctx, virtctl, args...)
-	command.Env = os.Environ()
-	if settings.Kubeconfig != "" {
-		command.Env = append(command.Env, "KUBECONFIG="+settings.Kubeconfig)
+	// A Running VMI can still be bringing up its network or SSH daemon.
+	deadline := time.NewTimer(5 * time.Minute)
+	defer deadline.Stop()
+	for {
+		command := exec.CommandContext(ctx, virtctl, args...)
+		command.Env = os.Environ()
+		if settings.Kubeconfig != "" {
+			command.Env = append(command.Env, "KUBECONFIG="+settings.Kubeconfig)
+		}
+		output, err := command.CombinedOutput()
+		if err == nil {
+			if !strings.Contains(string(output), config.ExpectedOutput) {
+				return fmt.Errorf("guest verification output lacks %q: %s", config.ExpectedOutput, strings.TrimSpace(string(output)))
+			}
+			return nil
+		}
+		message := strings.TrimSpace(string(output))
+		if !retryableGuestSSHFailure(message) {
+			return fmt.Errorf("guest verification command failed: %w: %s", err, message)
+		}
+		retry := time.NewTimer(2 * time.Second)
+		select {
+		case <-ctx.Done():
+			retry.Stop()
+			return fmt.Errorf("guest verification command failed: %w: %s", ctx.Err(), message)
+		case <-deadline.C:
+			retry.Stop()
+			return fmt.Errorf("guest verification command failed after waiting for SSH: %w: %s", err, message)
+		case <-retry.C:
+		}
 	}
-	output, err := command.CombinedOutput()
-	if err != nil {
-		return fmt.Errorf("guest verification command failed: %w: %s", err, strings.TrimSpace(string(output)))
-	}
-	if !strings.Contains(string(output), config.ExpectedOutput) {
-		return fmt.Errorf("guest verification output lacks %q: %s", config.ExpectedOutput, strings.TrimSpace(string(output)))
-	}
-	return nil
+}
+
+func retryableGuestSSHFailure(message string) bool {
+	return strings.Contains(message, "dialing VM: dial tcp ") &&
+		(strings.Contains(message, "connect: connection refused") ||
+			strings.Contains(message, "i/o timeout") ||
+			strings.Contains(message, "no route to host"))
 }

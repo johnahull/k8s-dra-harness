@@ -314,7 +314,7 @@ func BuildVMI(name, namespace string, config *runconfig.KubeVirt, attachment, de
 			UserDataSecretRef: &corev1.LocalObjectReference{Name: config.CloudInitSecret},
 		}}})
 		readOnly := true
-		devices.Disks = append(devices.Disks, virtv1.Disk{Name: "cloudinit", DiskDevice: virtv1.DiskDevice{CDRom: &virtv1.CDRomTarget{Bus: virtv1.DiskBusVirtio, ReadOnly: &readOnly}}})
+		devices.Disks = append(devices.Disks, virtv1.Disk{Name: "cloudinit", DiskDevice: virtv1.DiskDevice{CDRom: &virtv1.CDRomTarget{Bus: virtv1.DiskBusSATA, ReadOnly: &readOnly}}})
 	}
 	return &virtv1.VirtualMachineInstance{
 		TypeMeta:   metav1.TypeMeta{APIVersion: "kubevirt.io/v1", Kind: "VirtualMachineInstance"},

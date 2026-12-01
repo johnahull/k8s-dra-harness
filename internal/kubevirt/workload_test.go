@@ -7,6 +7,7 @@ import (
 
 	"github.com/johnahull/k8s-dra-harness/internal/runconfig"
 	corev1 "k8s.io/api/core/v1"
+	virtv1 "kubevirt.io/api/core/v1"
 )
 
 const (
@@ -80,6 +81,9 @@ func TestBuildVMIHostDeviceAndCloudInit(t *testing.T) {
 	}
 	if len(vmi.Spec.Domain.Devices.Disks) != 2 || vmi.Spec.Domain.Devices.Disks[1].CDRom == nil {
 		t.Fatalf("unexpected cloud-init disk: %+v", vmi.Spec.Domain.Devices.Disks)
+	}
+	if got := vmi.Spec.Domain.Devices.Disks[1].CDRom.Bus; got != virtv1.DiskBusSATA {
+		t.Fatalf("cloud-init CD-ROM bus = %q, want %q", got, virtv1.DiskBusSATA)
 	}
 }
 
